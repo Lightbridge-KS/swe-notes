@@ -1,0 +1,268 @@
+---
+title: "Enterprise application logging patterns"
+---
+
+## The big picture: logging is a pipeline
+
+```
+┌──────────────────────────── 1. EMIT (in your code) ─────────────────────────────┐
+│  Logger facade ─► structured event ─► + context (trace_id, user_id, tenant)     │
+│                 ─► level filter ─► redaction / allow-list                       │
+└───────────────────────────────────┬─────────────────────────────────────────────┘
+                                    │  JSON lines to stdout
+┌───────────────────────────────────▼──────── 2. SHIP ────────────────────────────┐
+│  Agent / collector (Fluent Bit, Vector, OpenTelemetry Collector)                │
+│  buffer · enrich (host, pod, version) · route by class · sample · drop noise    │
+└───────────────────────────────────┬─────────────────────────────────────────────┘
+                                    │
+┌───────────────────────────────────▼──────── 3. STORE & USE ─────────────────────┐
+│  Ops store (short retention)       Compliance store (WORM, long retention)      │
+│  ─► search · dashboards · alerts · jump from a trace to its logs                │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Each pattern below belongs to one of these three stages.
+
+---
+
+## Stage 1: Emitting (patterns in your code)
+
+### 1. Structured logging: log events, not sentences
+
+```
+❌  "User 42 failed login from 10.1.2.3 after 3 attempts"
+✅  {"event":"auth.login","outcome":"failure","user_id":"42",
+     "src_ip":"10.1.2.3","attempt":3}
+```
+
+A machine can query the structured version (`outcome=failure AND attempt>=3`) without fragile regex. The idea behind it is to treat a log as **data with a schema**, not prose.
+
+**Use message templates, not string interpolation.** In .NET:
+
+```csharp
+_logger.LogInformation("Order {OrderId} placed by {UserId}", orderId, userId);   // ✅ structured
+_logger.LogInformation($"Order {orderId} placed by {userId}");                   // ❌ structure lost
+```
+
+With the template, every "Order placed" event shares one template, so the backend can group them and still keep `OrderId` as a field you can query.
+
+### 2. Logger facade with pluggable sinks
+
+```
+ Your code ──► ILogger / logging.getLogger / SLF4J   (the abstraction)
+                         │
+          ┌──────────────┼───────────────┐
+          ▼              ▼               ▼
+       Console        OTel export     File (dev only)     (the sinks)
+```
+
+Application code depends only on the abstraction, which is the Dependency Inversion Principle. You can then swap Serilog for OpenTelemetry, or add a sink, without touching business logic. Libraries should **never** configure logging. Only the application's composition root does that.
+
+### 3. Log levels with an agreed policy
+
+Without a written policy, levels mean whatever each developer feels like. A workable one:
+
+| Level | Meaning | Litmus test |
+|---|---|---|
+| DEBUG/TRACE | Developer detail | Off in prod by default |
+| INFO | A meaningful state change: order placed, job finished, model loaded | Would an operator care that this happened? |
+| WARN | Unexpected but handled: retry succeeded, fallback used | Should someone look at it *eventually*? |
+| ERROR | The operation failed | Should someone act? **If not, it isn't an ERROR** |
+| FATAL | The process can't continue | It's about to exit |
+
+Noisy ERRORs cause alert fatigue, and then real errors get ignored.
+
+### 4. Contextual logging (scoped enrichment)
+
+You don't want to pass `request_id` and `user_id` into every function. Instead you **bind context once** at the edge, and every log line inside that scope inherits it.
+
+```
+  HTTP middleware: bind {request_id, user_id, tenant, route}
+        │
+        ├── service.place_order()      → log inherits context
+        │      └── repo.save()          → log inherits context
+        └── (scope ends → context cleared)
+```
+
+| Stack | Mechanism |
+|---|---|
+| Python | `contextvars` (e.g. `structlog.contextvars.bind_contextvars`) |
+| .NET | `ILogger.BeginScope(...)`, Serilog `LogContext.PushProperty` |
+| Java | MDC (Mapped Diagnostic Context) |
+
+```python
+# Python + structlog (FastAPI middleware)
+import structlog, uuid
+from structlog.contextvars import bind_contextvars, clear_contextvars
+
+@app.middleware("http")
+async def log_context(request, call_next):
+    clear_contextvars()
+    bind_contextvars(
+        request_id=request.headers.get("x-request-id", uuid.uuid4().hex),
+        route=request.url.path,
+    )
+    return await call_next(request)
+
+log = structlog.get_logger()
+log.info("order.placed", order_id="o_123")   # request_id + route attached automatically
+```
+
+### 5. Correlation IDs and distributed tracing
+
+In microservices, one user click touches several services. You need **one ID that follows the request everywhere**.
+
+```
+Browser ──► API Gateway ──► Order Svc ──► Payment Svc ──► Queue ──► Worker
+            traceparent: 00-4bf92f...-00f067aa...-01   (W3C header, propagated)
+
+logs:  trace_id=4bf92f   trace_id=4bf92f   trace_id=4bf92f   trace_id=4bf92f
+```
+
+Searching `trace_id=4bf92f` then returns the whole story across every service. Today the standard way to do this is **OpenTelemetry**: it propagates the W3C `traceparent` header and stamps `trace_id`/`span_id` onto your logs, so the backend can jump between a trace and its logs. Remember to carry the ID across **async boundaries** too, such as message headers on queue messages.
+
+### 6. Canonical log line (one wide event per request)
+
+Stripe made this pattern popular. As the request runs you collect facts, and at the end you emit **one rich line**:
+
+```json
+{"event":"http.request","route":"/studies/{id}","status":200,"duration_ms":182,
+ "user_id":"u_01HF","db_queries":4,"db_ms":61,"cache_hit":true,
+ "model_version":"cxr-v2.3","inference_ms":95,"feature_flags":["new_viewer"]}
+```
+
+One line answers most operational questions ("slow requests from tenant X that used flag Y?") without joining dozens of scattered lines. For an AI inference service, this is the natural home for model version, latency, and guardrail outcome. It also fits §13 of your guideline: metadata only, no clinical content.
+
+### 7. Typed or cataloged events
+
+At enterprise scale, treat event names as a **contract**: dot-namespaced (`auth.login`, `imaging_study.view`), documented in an event catalog, and ideally generated so they can't drift:
+
+```csharp
+public static partial class Log
+{
+    [LoggerMessage(EventId = 1001, Level = LogLevel.Information,
+                   Message = "Order {OrderId} placed by {UserId}")]
+    public static partial void OrderPlaced(ILogger logger, string orderId, string userId);
+}
+```
+
+The source-generated version is also faster, because it avoids boxing and parsing the template on each call.
+
+### 8. Log at boundaries, and log once
+
+```
+❌ Log-and-rethrow at every layer
+   repo: log.error(e); raise   →  service: log.error(e); raise  →  api: log.error(e)
+   = 3 stack traces for 1 failure
+
+✅ Add context as it bubbles up, log ONCE at the top-level handler
+   repo: raise RepoError(...) from e  →  service: raise  →  api: log.exception(...)
+```
+
+The rule is **"handle it or propagate it, not both."** The best places to log are system boundaries: incoming requests, outgoing calls, queue consume and publish, and job start and end.
+
+### 9. Audit logging is a domain concern, not a logging concern
+
+This one is often missed. An application log is **best-effort**: an agent can drop lines under backpressure. An **audit trail** is a business record and must not be lost.
+
+```
+                    ┌─────────── same DB transaction ───────────┐
+ update patient ──► │  UPDATE patients ...                        │
+                    │  INSERT INTO audit_outbox (event, actor...) │
+                    └────────────────────┬───────────────────────┘
+                                         ▼
+                            outbox relay ─► compliance store (WORM)
+```
+
+The **transactional outbox** pattern guarantees an audit record exists exactly when the change does. This is how you implement class B (the PDPA audit trail) in your guideline reliably.
+
+### 10. Privacy by design
+
+Log from an allow-list, use redacting types, pseudonymise identifiers with HMAC, and use regex redaction only as a safety net. Guideline §6 and §14 already cover this in detail, so I won't repeat it here.
+
+---
+
+## Stage 2: Shipping
+
+### 11. Logs as an event stream (Twelve-Factor)
+
+The app writes JSON to **stdout** and nothing else. It doesn't rotate files or know where logs go. The platform (Docker, Kubernetes, systemd) captures the stream, so routing becomes an infrastructure concern you can change without redeploying the app.
+
+### 12. Agent or collector
+
+```
+ Pod: [ app ] ─stdout─► node agent (Fluent Bit / Vector / OTel Collector)
+                            │  buffer to disk if backend is down
+                            │  enrich: host, pod, k8s labels, version
+                            │  route: log_class=audit → compliance store
+                            │         log_class=diagnostic → ops store
+                            ▼
+                         backends
+```
+
+The `log_class` field from your guideline is what makes routing automatic here.
+
+### 13. Non-blocking logging
+
+Logging must never take down or slow the request path:
+- Use async or batched sinks, bounded buffers, and an explicit **drop policy**: drop DEBUG first, never drop audit.
+- Skip expensive work when the level is off, e.g. `if logger.isEnabledFor(DEBUG)`, or lazy arguments.
+- Never log inside hot loops. Aggregate first, then log one summary line.
+
+---
+
+## Stage 3: Storing and using
+
+### 14. Sampling and rate limiting
+
+| Keep 100% | Sample |
+|---|---|
+| Errors, slow requests, security events, **audit** | Successful health checks, high-volume 200s (1–10%) |
+
+**Head sampling** decides at the start of a request (cheap, but blind to outcome). **Tail sampling** decides after the request finishes, so it can keep everything that errored. The OTel Collector supports tail sampling.
+
+### 15. Dynamic log levels
+
+You should be able to turn on DEBUG for **one service, one tenant, or one user** at runtime, through a config flag or admin endpoint, without redeploying. Then you can debug in prod without flooding storage.
+
+### 16. Pick the right signal
+
+```
+Metrics  → "How many / how fast?"   cheap, aggregated, good for alerts (SLOs)
+Traces   → "Where did time go?"     request path across services
+Logs     → "What exactly happened?" detailed events, context
+```
+
+**Anti-pattern:** computing request counts by grepping logs. Emit a metric for that, and keep logs for the details.
+
+### 17. Tiered storage and lifecycle
+
+Hot storage (fast search, days) → warm → cold or archive (cheap, months) → auto-delete. Retention is set per `log_class`, as in guideline §9.
+
+---
+
+## Common anti-patterns
+
+| Anti-pattern | Why it hurts |
+|---|---|
+| `print()` and local log files in containers | Lost when the container dies, can't be searched |
+| String-interpolated messages | Can't group or query |
+| Log-and-rethrow | Duplicate noise, confusing counts |
+| ERROR for expected conditions | Alert fatigue |
+| No correlation ID | Can't reconstruct one request |
+| Dumping whole objects or request bodies | Leaks personal data and secrets |
+| Using app logs as the audit store | Best-effort pipeline, so records can be lost |
+| Logging in tight loops | Cost explosion and slow requests |
+
+## A maturity ladder
+
+```
+L0  print / local files
+L1  leveled, structured JSON to stdout, level policy written down
+L2  central aggregation + correlation/request IDs + redaction
+L3  OpenTelemetry trace↔log correlation, canonical log lines, sampling, dynamic levels
+L4  split pipelines by class (ops vs compliance/WORM), outbox-based audit,
+    SLO alerting from metrics, event catalog as a contract
+```
+
+The PDPA/CCA guideline mostly asks for L4 controls on the compliance side. Most teams get there by climbing L1→L3 first on the engineering side.

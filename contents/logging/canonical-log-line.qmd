@@ -1,0 +1,176 @@
+---
+title: "Canonical log line"
+---
+
+A **canonical log line** is one log record per request (or per job or message) that holds everything worth knowing about that unit of work. You write it once, at the very end. Throughout the request you collect fields into a dictionary, and when the request finishes you emit that dictionary as a single wide JSON object.
+
+Stripe's engineering blog introduced the name "canonical log lines." Honeycomb and the observability community call the same idea **wide events**.
+
+---
+
+## 1. The problem it solves
+
+The usual way to log scatters one request across many short lines:
+
+```
+Traditional "narrative" logging (one request → many lines)
+──────────────────────────────────────────────────────────
+10:00:01.100  INFO  GET /studies/123 started
+10:00:01.105  DEBUG user u_01HF authenticated
+10:00:01.120  DEBUG cache hit for study 123
+10:00:01.180  DEBUG 4 queries took 61ms
+10:00:01.276  INFO  inference done cxr-v2.3 95ms
+10:00:01.282  INFO  request finished 200
+      ▲
+      └── interleaved with 1000s of lines from OTHER concurrent requests
+          → to answer "why was this slow?" you must grep + stitch by request_id
+```
+
+A canonical log line puts all of that in one record:
+
+```
+Canonical log line (one request → one line)
+──────────────────────────────────────────────────────────
+{"event":"http.request","route":"/studies/{id}","status":200,"duration_ms":182,
+ "user_id":"u_01HF","db_queries":4,"db_ms":61,"cache_hit":true,
+ "model_version":"cxr-v2.3","inference_ms":95,"feature_flags":["new_viewer"]}
+      ▲
+      └── every row = one request, every key = one queryable column
+```
+
+The second form is easy to query because the log store can treat it as a table, with one row per request and one column per field.
+
+---
+
+## 2. How it works: accumulate, then emit once
+
+```
+ request in
+    │
+    ▼
+┌──────────────┐  creates empty context  ev = {request_id, route, ...}
+│  middleware  │──────────────────────────────────────────────┐
+└──────┬───────┘                                              │
+       ▼                                                      │
+┌──────────────┐  annotate(user_id=..., roles=...)            │
+│  auth layer  │─────────────────────────────────────────────►│
+└──────┬───────┘                                              │
+       ▼                                                      │  ev grows
+┌──────────────┐  annotate(cache_hit=True, db_queries=4,      │  (one dict
+│  data layer  │           db_ms=61)  ──────────────────────► │   per request)
+└──────┬───────┘                                              │
+       ▼                                                      │
+┌──────────────┐  annotate(model_version="cxr-v2.3",          │
+│  AI service  │           inference_ms=95) ────────────────► │
+└──────┬───────┘                                              │
+       ▼                                                      ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ middleware `finally:`  add status, duration_ms → log.info(ev)    │
+│                        (ALWAYS runs, even on exception)          │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+The rule that matters most is to emit exactly once, inside a `finally` block or the equivalent. The requests that error or time out are the ones you most need to see, so they must produce a line too.
+
+---
+
+## 3. Reading your example field by field
+
+| Group | Fields | Question it answers |
+|---|---|---|
+| **What** | `event`, `route` | What kind of work was this? `route` is the template (`/studies/{id}`), not the raw URL, so all study requests group together. |
+| **Outcome** | `status` | Did it succeed? |
+| **Total cost** | `duration_ms` | How slow was it from the user's side? |
+| **Who** | `user_id` | Is the problem limited to one user, one role or one site? |
+| **Breakdown** | `db_queries`, `db_ms`, `cache_hit` | Where did the time go? 61 ms went to the database and the cache hit. |
+| **AI-specific** | `model_version`, `inference_ms` | Did the new model version make things slower or worse? |
+| **Context** | `feature_flags` | Is the new viewer behind the change? |
+
+The timing fields also add up to a rough budget: 182 ms total ≈ 61 ms database + 95 ms inference + about 26 ms of everything else (framework, serialization, network). That single line tells you where the time went.
+
+---
+
+## 4. Why one wide line beats many narrow ones
+
+Because each request is one row, you can answer questions after the fact that nobody planned for when writing the code:
+
+```sql
+-- "Did cxr-v2.3 get slower, and only for the new viewer?"
+SELECT model_version,
+       'new_viewer' IN feature_flags AS new_viewer,
+       percentile(inference_ms, 95)  AS p95_inf,
+       count(*)
+FROM   logs
+WHERE  event = 'http.request' AND route = '/studies/{id}'
+GROUP  BY 1, 2;
+
+-- "Are cache misses what drives the slow requests?"
+SELECT cache_hit, avg(duration_ms), avg(db_queries) FROM logs GROUP BY cache_hit;
+```
+
+Compared with other approaches:
+
+```
+                 Metrics              Narrow logs           Canonical line / wide event
+                 ─────────            ───────────           ───────────────────────────
+Pre-aggregated?  yes (counters)       no                    no (raw, per request)
+Slice by user_id no (cardinality      painful (join by      yes, it's just a column
+ / version /     explosion)           request_id)
+ flag combo?
+New question     redeploy new         grep + regex          just write a new query
+ later?          metric
+```
+
+Metrics are still the right tool for cheap dashboards and alerts. Wide events are what you query when you need to find out why something happened.
+
+---
+
+## 5. Minimal implementation (Python / FastAPI)
+
+```python
+import time, json, logging, contextvars
+from fastapi import FastAPI, Request
+
+_event: contextvars.ContextVar[dict] = contextvars.ContextVar("wide_event")
+log = logging.getLogger("canonical")
+app = FastAPI()
+
+def annotate(**fields) -> None:
+    """Add fields to the current request's canonical line from anywhere."""
+    _event.get().update(fields)
+
+@app.middleware("http")
+async def canonical_log_line(request: Request, call_next):
+    ev = {"event": "http.request", "method": request.method,
+          "request_id": request.headers.get("x-request-id")}
+    token = _event.set(ev)
+    t0, status = time.perf_counter(), 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    except Exception as e:
+        ev["error_type"] = type(e).__name__
+        raise
+    finally:                                   # emit exactly once, always
+        route = request.scope.get("route")     # template, e.g. /studies/{id}
+        ev.update(route=getattr(route, "path", None), status=status,
+                  duration_ms=round((time.perf_counter() - t0) * 1000))
+        log.info(json.dumps(ev))
+        _event.reset(token)
+
+# ...anywhere deeper in the code:
+# annotate(model_version="cxr-v2.3", inference_ms=95, cache_hit=True)
+```
+
+This works because the dict is mutable and shared through a `ContextVar`. Any layer can add a field without passing a logger or the dict through every function signature.
+
+---
+
+## 6. Practical tips
+
+- **Always include the standard envelope fields:** `ts`, `service`, `env`, `version`, `request_id`/`trace_id`. Your guideline already requires these in §5.3.
+- **Put the unit in the field name,** as in `_ms` and `_bytes`, and keep names identical across services so queries work everywhere.
+- **Keep counts and timings as numbers,** not strings like `"95ms"`, so you can aggregate them.
+- **Sample with care.** At high volume, keep 100% of errors and slow requests and sample the fast successes (tail sampling).
+- **Use it alongside other logs, not instead of them.** An occasional `ERROR` line with a stack trace is still useful. Include its `request_id` so it links back to the canonical line.

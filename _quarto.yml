@@ -1,0 +1,35 @@
+project:
+  type: book
+
+book:
+  title: "SWE Notes"
+  author: "Kittipos Sirivongrungson"
+  date: today
+  repo-url: https://github.com/Lightbridge-KS/swe-notes
+  site-url: https://swe-notes-lightbridge.netlify.app
+  chapters:
+    - index.qmd
+    - part: Logging
+      chapters:
+        - text: Enterprise logging patterns
+          href: "contents/logging/overview-enterprise-logging.qmd"
+        - text: Canonical log line
+          href: "contents/logging/canonical-log-line.qmd"
+        - text: Log at boundaries, Log once
+          href: "contents/logging/log-at-boundary-log-once.qmd"
+        - text: Audit log vs Application Log
+          href: "contents/logging/auditlog-vs-applog.qmd"
+
+format:
+  html:
+    theme:
+      light:
+        - theme/warm-light.scss
+      dark:
+        - theme/warm-dark.scss
+    toc-depth: 4
+    highlight-style:
+      light: theme/atom-one-light-warm.theme
+      dark: theme/atom-one-dark-warm.theme
+
+freeze: auto

@@ -1,0 +1,114 @@
+---
+title: "Log at boundaries, Log once"
+---
+
+It's a rule of thumb for **where** a log line belongs and **how many times** an event gets written. (Your project's logging guideline doesn't use this phrase. Below is the general principle and how it fits that guideline.)
+
+## 1. "Log at boundaries"
+
+A **boundary** is any point where control or data crosses the edge of your code:
+
+```
+          ┌──────────────── your service ─────────────────┐
+ HTTP ───►│ ① inbound edge   (middleware / controller)   │
+ request  │      │                                        │
+          │      ▼                                        │
+          │ ② use-case edge  (application service)       │
+          │      │                                        │
+          │      ▼                                        │
+          │   domain logic   ← pure: NO logging here      │
+          │      │                                        │
+          │      ▼                                        │
+          │ ③ outbound edge  (DB repo, PACS client, HTTP)│──► DB / PACS / API
+          └───────────────────────────────────────────────┘
+   also: queue consume/publish, job start/end, process start/stop
+```
+
+At a boundary you know the **context**: who the user is, which request this is, what went in and what came out. Deep inside the domain you don't know any of that. If you log there, you get lines like `"value is None"` with no user, no request and nothing to tie them together.
+
+So inner code **returns values or raises exceptions**, and the edges decide what's worth recording. This also keeps the domain clean: entities and business rules don't depend on a logger.
+
+## 2. "Log once"
+
+Each **event** should produce **one** log record, written where it gets **handled**, not at every layer it passes through.
+
+The classic mistake is to log the error and then rethrow it:
+
+```python
+# ❌ Same failure logged 3 times, with 3 stack traces
+def fetch_study(id):
+    try:
+        return pacs.get(id)
+    except PacsError as e:
+        log.error("PACS failed: %s", e)      # #1
+        raise
+
+def view_study(user, id):
+    try:
+        return fetch_study(id)
+    except PacsError as e:
+        log.error("view failed: %s", e)      # #2
+        raise
+
+@app.get("/studies/{id}")
+def handler(id):
+    try:
+        return view_study(current_user(), id)
+    except PacsError as e:
+        log.exception("request failed")      # #3
+        return 502
+```
+
+The fix: at each layer, either **handle** the error (and log it) or **propagate** it (adding context if useful). Never do both.
+
+```python
+# ✅ Inner layers add context, don't log
+def fetch_study(id):
+    try:
+        return pacs.get(id)
+    except PacsError as e:
+        raise StudyUnavailable(study_id=id) from e   # wrap, don't log
+
+# ✅ The boundary that handles it logs exactly once
+@app.get("/studies/{id}")
+def handler(id):
+    try:
+        return view_study(current_user(), id)
+    except StudyUnavailable as e:
+        log.exception("study.view_failed", extra={"study_id": e.study_id})
+        return 502
+```
+
+Duplicate logging causes four problems:
+
+- **Noise and cost:** 3× the volume for one incident.
+- **Wrong metrics:** alerting counts 3 errors when only 1 happened.
+- **Lost signal:** each copy has only partial context, so nobody can find "the" line.
+- **Privacy:** if a value leaks into the message, it now leaks 3 times. That works against PDPA s.22 (data minimisation) in your guideline.
+
+## 3. Getting context without logging everywhere
+
+Inner layers don't need to log just to make sure the boundary log has `user_id` and `request_id`. **Bind context once** at the inbound edge and let every later log line inherit it automatically:
+
+```python
+# middleware (boundary ①)
+structlog.contextvars.bind_contextvars(
+    request_id=req_id, user_id=user.id, session_id=sid
+)
+# any log call later in this request automatically carries those fields
+```
+
+## 4. How this maps to your log classes
+
+"Log once" means once **per event**, not once per request. One request can correctly produce several records from different classes:
+
+```
+GET /studies/st_789
+ ├─ ① inbound middleware → class A access log       (who, IP, route, status)
+ ├─ ② use case           → class B audit event      (imaging_study.view, subject.pid, purpose)
+ └─ ① top-level handler  → class D error, if failed (once, with stack trace)
+```
+
+The audit event (class B) belongs at the **use-case boundary**. That's the place where the business decision "this user viewed this patient's study" actually happens. It doesn't belong in the HTTP layer, which only sees a URL, and it doesn't belong in the repository, which might be called for other reasons.
+
+The main exception is short-retention debug logs (class D, 14–30 days in your guideline). It's fine to add inner debug lines temporarily while troubleshooting, as long as they're off or filtered in production.
