@@ -1,0 +1,4 @@
+- source: project
+  netlify:
+    - id: 466ba4d4-5674-4727-8552-e5afbc63cdb2
+      url: https://swe-notes-lightbridge.netlify.app
